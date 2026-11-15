@@ -1647,17 +1647,18 @@ local function renderLeaf(leaf: ClientLeaf, dt: number, serverNow: number, camer
 	local assembly = findAssembly(leaf.rig)
 	refreshLockIndicator(leaf, assembly)
 	local pendingPush = localPushStates[leaf.rig]
-	local lockedForPush = assembly and assembly:GetAttribute("Locked") == true
-	local yieldMinimumSpeed = tonumber(setting(leaf.rig, assembly, "LocalPushYieldMinNormalSpeed", Config.LocalPushYieldMinNormalSpeed)) or Config.LocalPushYieldMinNormalSpeed
-	if localRoot and DoorAccess and DoorAccess.GetPushContactPart and DoorAccess.GetPushContactPart(localRoot) ~= localRoot then
-		-- Holding slows walking below the ordinary speed-6 yield threshold.
-		yieldMinimumSpeed = math.min(yieldMinimumSpeed, Config.PushMinimumSpeed or 0.75)
+	-- The lock/yield-speed lookups only matter while a local push is pending; this runs
+	-- for every nearby door each frame, so resolve them lazily.
+	local localContactYield = false
+	if Config.LocalPushCollisionYield == true and pendingPush ~= nil and serverNow <= pendingPush.expiresAt then
+		local lockedForPush = assembly and assembly:GetAttribute("Locked") == true
+		local yieldMinimumSpeed = tonumber(setting(leaf.rig, assembly, "LocalPushYieldMinNormalSpeed", Config.LocalPushYieldMinNormalSpeed)) or Config.LocalPushYieldMinNormalSpeed
+		if localRoot and DoorAccess and DoorAccess.GetPushContactPart and DoorAccess.GetPushContactPart(localRoot) ~= localRoot then
+			-- Holding slows walking below the ordinary speed-6 yield threshold.
+			yieldMinimumSpeed = math.min(yieldMinimumSpeed, Config.PushMinimumSpeed or 0.75)
+		end
+		localContactYield = not lockedForPush and pendingPush.normalSpeed >= yieldMinimumSpeed
 	end
-	local localContactYield = Config.LocalPushCollisionYield == true
-		and not lockedForPush
-		and pendingPush ~= nil
-		and serverNow <= pendingPush.expiresAt
-		and pendingPush.normalSpeed >= yieldMinimumSpeed
 	-- A LocalPushState exists only after the short swept-volume, movement-direction,
 	-- side, height, and lock checks pass. Honor it immediately instead of waiting for
 	-- the root to enter the body-contact gap, when Roblox may already have killed the
@@ -1674,8 +1675,14 @@ local function renderLeaf(leaf: ClientLeaf, dt: number, serverNow: number, camer
 		leaf.collisionEnabled = true
 		local closedMirror = leaf.localCollision
 		if closedMirror and closedMirror.Parent and leaf.hingeToCollision then
-			closedMirror.CFrame = leaf.hinge.CFrame * CFrame.Angles(0, leaf.snapshotAngle, 0) * leaf.hingeToCollision
-			closedMirror.CanCollide = true
+			-- Every frame for every closed door: only write when the pose actually changed.
+			local closedCFrame = leaf.hinge.CFrame * CFrame.Angles(0, leaf.snapshotAngle, 0) * leaf.hingeToCollision
+			if closedMirror.CFrame ~= closedCFrame then
+				closedMirror.CFrame = closedCFrame
+			end
+			if not closedMirror.CanCollide then
+				closedMirror.CanCollide = true
+			end
 		end
 	end
 	if leaf.initialized
