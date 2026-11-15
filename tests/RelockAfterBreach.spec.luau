@@ -13,6 +13,8 @@ return function(serverSource, clientSource)
 		model:SetAttribute("LockPromptEnabled", true)
 		model:SetAttribute("AllowPlayerLocking", true)
 		local rig = Instance.new("Model", model)
+		local head = Instance.new("Part", rig)
+		head.Name = "Head"
 		rig:SetAttribute("Breached", true)
 		rig:SetAttribute("LockBroken", true)
 		rig:SetAttribute("Health", 0)
@@ -22,12 +24,14 @@ return function(serverSource, clientSource)
 			angle = 0, velocity = 0, mode = "Idle", drivers = {}, contacts = {}, lockPrompt = prompt,
 			collision = Instance.new("Part", rig)}
 		local state = {model = model, leaves = {leaf}, locked = false, pendingLock = false}
+		leaf.promptAnchor = leaf.collision
 		local api = {state = state, leaf = leaf, closed = true, allowed = true, closes = 0, player = {}}
 		local function attr(object, key, fallback)
 			local value = object:GetAttribute(key)
 			return if value == nil then fallback else value
 		end
 		local env = setmetatable({
+			player = {Character = rig},
 			DoorService = {}, assemblies = {[model] = state}, leafByRig = {[rig] = leaf}, pendingLockAssemblies = {},
 			Config = {ExternalLockRepairsBrokenLock = true, RelockAfterBreach = true, MaxHealth = 100,
 				PromptStackSpacing = 58, SoundNames = {Lock = "Lock", Unlock = "Unlock"}},

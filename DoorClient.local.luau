@@ -896,9 +896,23 @@ local function updateLocalPromptState(leaf: ClientLeaf)
 	end
 
 	disableServerPromptsLocally(leaf.rig)
+	-- Local prompt anchors are separate from the visible slab. Native prompt LOS
+	-- would hit that slab, so exclude only this door and its private presentation.
+	local character = player.Character
+	local head = character and (character:FindFirstChild("Head") or character:FindFirstChild("HumanoidRootPart"))
+	local visible = false
+	if head and head:IsA("BasePart") and leaf.promptAnchor then
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		local ignored: {Instance} = {character :: Model, leaf.rig}
+		if leaf.localCollision then table.insert(ignored, leaf.localCollision) end
+		if leaf.renderModel then table.insert(ignored, leaf.renderModel) end
+		params.FilterDescendantsInstances = ignored
+		visible = workspace:Raycast(head.Position, leaf.promptAnchor.Position - head.Position, params) == nil
+	end
 
 	if leaf.doorPrompt then
-		if leaf.broken then
+		if leaf.broken or not visible then
 			leaf.doorPrompt.Enabled = false
 		else
 			local locked = assembly:GetAttribute("Locked") == true
@@ -922,7 +936,7 @@ local function updateLocalPromptState(leaf: ClientLeaf)
 
 	if leaf.lockPrompt then
 		local action = if assembly:GetAttribute("Locked") == true then "Unlock" else "Lock"
-		leaf.lockPrompt.Enabled = not leaf.broken
+		leaf.lockPrompt.Enabled = visible and not leaf.broken
 			and (assembly:GetAttribute("Breached") ~= true or assembly:GetAttribute("RelockAfterBreach") ~= false)
 			and setting(leaf.rig, assembly, "LockPromptEnabled", false) == true
 			and setting(leaf.rig, assembly, "AllowPlayerLocking", false) == true
@@ -933,7 +947,7 @@ local function updateLocalPromptState(leaf: ClientLeaf)
 	if leaf.kickPrompt then
 		local locked = assembly:GetAttribute("Locked") == true
 		local onlyLocked = setting(leaf.rig, assembly, "KickOnlyWhenLocked", false) == true
-		leaf.kickPrompt.Enabled = not leaf.broken
+		leaf.kickPrompt.Enabled = visible and not leaf.broken
 			and setting(leaf.rig, assembly, "KickPromptEnabled", false) == true
 			and (locked or not onlyLocked)
 		leaf.kickPrompt.ActionText = if locked
