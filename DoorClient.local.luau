@@ -96,6 +96,11 @@ local Config = {
 	BreachShakeDeg = 7.0,
 }
 local UISpr = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Hud"):WaitForChild("UISpr"))
+local attachmentPoolModule = ReplicatedStorage:FindFirstChild("Modules")
+attachmentPoolModule = attachmentPoolModule and attachmentPoolModule:FindFirstChild("AttachmentPool")
+local AttachmentPool: any = if attachmentPoolModule and attachmentPoolModule:IsA("ModuleScript")
+	then require(attachmentPoolModule)
+	else nil
 local DoorAccess: any = nil
 do
 	local sharedFolder = ReplicatedStorage:FindFirstChild("DoorSystemShared")
@@ -139,7 +144,11 @@ export type ClientLeaf = {
 	leafModel: Model,
 	renderModel: Model?,
 	sourceLocalTransparency: {[BasePart]: number},
+	sourceDecalTransparency: {[Decal]: number},
 	sourceCanQuery: {[BasePart]: boolean},
+	sourceConnections: {[Instance]: {RBXScriptConnection}},
+	sourceHierarchyConnections: {RBXScriptConnection},
+	sourceRefreshPending: boolean,
 	sourceHidden: boolean,
 	collision: BasePart?,
 	localCollision: BasePart?,
@@ -208,6 +217,46 @@ renderFolder.Name = "_DoorSystemClientRender"
 renderFolder.Archivable = false
 renderFolder.Parent = workspace
 
+local PARKED_PROXY_CFRAME = CFrame.new(0, -10000, 0)
+local promptAnchorPool: { BasePart } = {}
+local localCollisionPool: { BasePart } = {}
+
+local function releaseLocalCollision(proxy: BasePart?)
+	if not proxy or not proxy:IsDescendantOf(workspace) then
+		return
+	end
+	local hitPart = proxy:FindFirstChild("DoorHitPart")
+	if hitPart and hitPart:IsA("ObjectValue") then
+		hitPart.Value = nil
+	end
+	proxy.CanCollide = false
+	proxy.CanQuery = false
+	proxy.CFrame = PARKED_PROXY_CFRAME
+	proxy.Name = "_DoorSystemLocalCollision_Parked"
+	proxy.Parent = renderFolder
+	table.insert(localCollisionPool, proxy)
+end
+
+local function releasePromptAnchor(anchor: BasePart?)
+	if not anchor or not anchor:IsDescendantOf(workspace) then
+		return
+	end
+	local attachment = anchor:FindFirstChild("_DoorSystemLocalPromptAttachment")
+	if attachment then
+		for _, child in attachment:GetChildren() do
+			child:Destroy()
+		end
+	end
+	for _, child in anchor:GetChildren() do
+		if child ~= attachment then
+			child:Destroy()
+		end
+	end
+	anchor.CFrame = PARKED_PROXY_CFRAME
+	anchor.Parent = renderFolder
+	table.insert(promptAnchorPool, anchor)
+end
+
 local function setting(rig: Model, assembly: Instance?, name: string, fallback: any): any
 	if DoorAccess and DoorAccess.GetSetting and assembly and assembly:IsA("Model") then
 		return DoorAccess.GetSetting(assembly, rig, name, fallback)
@@ -262,39 +311,58 @@ local function axisTransform(axis: string, degrees: number): CFrame
 	return CFrame.Angles(r, 0, 0)
 end
 
-local function setSourceHidden(leaf: ClientLeaf, hidden: boolean)
-	if hidden == leaf.sourceHidden then
-		return
-	end
-
-	for _, descendant in leaf.leafModel:GetDescendants() do
-		if descendant:IsA("BasePart") then
-			if hidden then
-				if leaf.sourceLocalTransparency[descendant] == nil then
-					leaf.sourceLocalTransparency[descendant] = descendant.LocalTransparencyModifier
-				end
-				if leaf.sourceCanQuery[descendant] == nil then
-					leaf.sourceCanQuery[descendant] = descendant.CanQuery
-				end
-				descendant.LocalTransparencyModifier = 1
-				-- The replicated source leaf stays at the authored/server pose while the
-				-- visible clone is reconstructed locally. Never let local raycasts hit
-				-- that hidden geometry; DoorCollision remains the authoritative query target.
-				descendant.CanQuery = false
-			else
-				local original = leaf.sourceLocalTransparency[descendant]
-				descendant.LocalTransparencyModifier = if original ~= nil then original else 0
-				local originalCanQuery = leaf.sourceCanQuery[descendant]
-				if originalCanQuery ~= nil then
-					descendant.CanQuery = originalCanQuery
-				end
+local function setSourceDescendantHidden(leaf: ClientLeaf, descendant: Instance, hidden: boolean)
+	if descendant:IsA("BasePart") then
+		if hidden then
+			if leaf.sourceLocalTransparency[descendant] == nil then
+				leaf.sourceLocalTransparency[descendant] = descendant.LocalTransparencyModifier
+			end
+			if leaf.sourceCanQuery[descendant] == nil then
+				leaf.sourceCanQuery[descendant] = descendant.CanQuery
+			end
+			descendant.LocalTransparencyModifier = 1
+			-- The replicated source leaf stays at the authored/server pose while the
+			-- visible clone is reconstructed locally. Never let local raycasts hit
+			-- that hidden geometry; DoorCollision remains the authoritative query target.
+			descendant.CanQuery = false
+		else
+			local original = leaf.sourceLocalTransparency[descendant]
+			descendant.LocalTransparencyModifier = if original ~= nil then original else 0
+			local originalCanQuery = leaf.sourceCanQuery[descendant]
+			if originalCanQuery ~= nil then
+				descendant.CanQuery = originalCanQuery
 			end
 		end
+	elseif descendant:IsA("Decal") then
+		-- Decals and Textures remain visible when only their parent part is hidden.
+		if hidden then
+			if leaf.sourceDecalTransparency[descendant] == nil then
+				leaf.sourceDecalTransparency[descendant] = descendant.Transparency
+			end
+			descendant.Transparency = 1
+		else
+			local original = leaf.sourceDecalTransparency[descendant]
+			if original ~= nil then descendant.Transparency = original end
+		end
 	end
-	leaf.sourceHidden = hidden
 end
 
-local function destroyRenderModel(leaf: ClientLeaf, showSource: boolean)
+local function setSourceHidden(leaf: ClientLeaf, hidden: boolean)
+	if hidden == leaf.sourceHidden then return end
+	-- Change ownership first so restoration does not trip our visibility guards.
+	leaf.sourceHidden = hidden
+	for _, descendant in leaf.leafModel:GetDescendants() do
+		if hidden then
+			if descendant:IsA("BasePart") then
+				leaf.sourceLocalTransparency[descendant] = descendant.LocalTransparencyModifier
+				leaf.sourceCanQuery[descendant] = descendant.CanQuery
+			elseif descendant:IsA("Decal") then leaf.sourceDecalTransparency[descendant] = descendant.Transparency end
+		end
+		setSourceDescendantHidden(leaf, descendant, hidden)
+	end
+end
+
+local function destroyRenderModel(leaf: ClientLeaf, showSource: boolean, keepCollision: boolean?)
 	if leaf.frontMotor then
 		UISpr.stop(leaf.frontMotor)
 	end
@@ -312,19 +380,24 @@ local function destroyRenderModel(leaf: ClientLeaf, showSource: boolean)
 	leaf.lockFrontMotor = nil
 	leaf.lockBackMotor = nil
 	leaf.lockIndicatorState = nil
+	-- A rebuild/removal destroys this sound with its render root.
+	leaf.activeMotionSound = nil
 
 	if leaf.renderModel then
+		if AttachmentPool then
+			AttachmentPool.ReleaseDescendants(leaf.renderModel)
+		end
 		leaf.renderModel:Destroy()
 		leaf.renderModel = nil
 	end
 
-	if leaf.localCollision then
-		leaf.localCollision:Destroy()
+	if not keepCollision and leaf.localCollision then
+		releaseLocalCollision(leaf.localCollision)
 		leaf.localCollision = nil
 	end
 	-- Restore the replicated collision slab locally when the private presentation
 	-- proxy is no longer being used. Do not force it on for a legacy broken leaf.
-	if leaf.collision and leaf.collision.Parent and not leaf.broken and leaf.sourceCollisionCanCollide ~= nil then
+	if not keepCollision and leaf.collision and leaf.collision.Parent and not leaf.broken and leaf.sourceCollisionCanCollide ~= nil then
 		leaf.collision.CanCollide = leaf.sourceCollisionCanCollide
 		leaf.collision.CanQuery = true
 		leaf.collision.Transparency = 1
@@ -348,6 +421,9 @@ local function ensureRenderModel(leaf: ClientLeaf): Model?
 	end
 
 	local source = leaf.leafModel
+	-- A replacement clone must use authored visibility, not our hidden-source overrides.
+	-- This entire copy/restore operation does not yield, so the source is never rendered.
+	setSourceHidden(leaf, false)
 	local oldArchivable = source.Archivable
 	source.Archivable = true
 	local clone = source:Clone()
@@ -360,6 +436,16 @@ local function ensureRenderModel(leaf: ClientLeaf): Model?
 			descendant:Destroy()
 		elseif descendant:IsA("ProximityPrompt") then
 			descendant:Destroy()
+		elseif descendant:IsA("JointInstance") or descendant:IsA("WeldConstraint") then
+			-- A partially replicated weld must never attach the render clone to a
+			-- stationary server part outside it. Rebuild when its references arrive.
+			if not descendant.Part0 or not descendant.Part1
+				or not descendant.Part0:IsDescendantOf(clone) or not descendant.Part1:IsDescendantOf(clone) then
+				descendant:Destroy()
+			end
+		elseif descendant:IsA("Constraint") then
+			if (descendant.Attachment0 and not descendant.Attachment0:IsDescendantOf(clone))
+				or (descendant.Attachment1 and not descendant.Attachment1:IsDescendantOf(clone)) then descendant:Destroy() end
 		elseif descendant:IsA("BasePart") then
 			descendant.CanCollide = false
 			descendant.CanTouch = false
@@ -372,9 +458,38 @@ local function ensureRenderModel(leaf: ClientLeaf): Model?
 	-- remainder is local-only, so there are no server corrections fighting the welds.
 	local cloneRootInst = clone:FindFirstChild("Root", true)
 	local cloneRoot = if cloneRootInst and cloneRootInst:IsA("BasePart") then cloneRootInst else nil
+	-- Streamed parts can arrive before their welds. Keep those visuals anchored
+	-- until a complete Root connection exists; PivotTo still moves them correctly.
+	local connected: {[BasePart]: boolean} = {}
+	if cloneRoot then
+		local neighbours: {[BasePart]: {BasePart}} = {}
+		for _, joint in clone:GetDescendants() do
+			local a: BasePart? = nil
+			local b: BasePart? = nil
+			if joint:IsA("JointInstance") or joint:IsA("WeldConstraint") then a, b = joint.Part0, joint.Part1
+			elseif joint:IsA("RigidConstraint") then
+				a = joint.Attachment0 and joint.Attachment0:FindFirstAncestorWhichIsA("BasePart")
+				b = joint.Attachment1 and joint.Attachment1:FindFirstAncestorWhichIsA("BasePart")
+			end
+			if a and b then
+				neighbours[a] = neighbours[a] or {}
+				neighbours[b] = neighbours[b] or {}
+				table.insert(neighbours[a], b) table.insert(neighbours[b], a)
+			end
+		end
+		local pending = {cloneRoot}
+		connected[cloneRoot] = true
+		local index = 1
+		while index <= #pending do
+			for _, part in neighbours[pending[index]] or {} do
+				if not connected[part] then connected[part] = true table.insert(pending, part) end
+			end
+			index += 1
+		end
+	end
 	for _, descendant in clone:GetDescendants() do
 		if descendant:IsA("BasePart") then
-			descendant.Anchored = if cloneRoot then descendant == cloneRoot else true
+			descendant.Anchored = descendant == cloneRoot or not connected[descendant]
 		end
 	end
 
@@ -404,6 +519,89 @@ local function ensureRenderModel(leaf: ClientLeaf): Model?
 	return clone
 end
 
+local function queueSourceRefresh(leaf: ClientLeaf)
+	if leaf.sourceRefreshPending then return end
+	leaf.sourceRefreshPending = true
+	task.defer(function()
+		leaf.sourceRefreshPending = false
+		if leaves[leaf.rig] ~= leaf or not leaf.leafModel.Parent or leaf.broken then return end
+		local authoredOffset = leaf.rig:GetAttribute("ClosedHingeToLeaf")
+		if typeof(authoredOffset) == "CFrame" then leaf.hingeToLeaf = authoredOffset end
+		destroyRenderModel(leaf, false, true)
+		ensureRenderModel(leaf)
+	end)
+end
+
+local function bindSourceDescendant(leaf: ClientLeaf, descendant: Instance)
+	if leaf.sourceConnections[descendant] then return end
+	local connections = {}
+	local function watch(property: string, callback: () -> ())
+		table.insert(connections, descendant:GetPropertyChangedSignal(property):Connect(callback))
+	end
+	if descendant:IsA("BasePart") then
+		watch("Transparency", function() if leaf.sourceHidden then queueSourceRefresh(leaf) end end)
+		watch("LocalTransparencyModifier", function()
+			if leaf.sourceHidden and descendant.LocalTransparencyModifier ~= 1 then
+				leaf.sourceLocalTransparency[descendant] = descendant.LocalTransparencyModifier
+				setSourceDescendantHidden(leaf, descendant, true)
+			end
+		end)
+		watch("CanQuery", function()
+			if leaf.sourceHidden and descendant.CanQuery then descendant.CanQuery = false end
+		end)
+	elseif descendant:IsA("Decal") then
+		watch("Transparency", function()
+			if leaf.sourceHidden and descendant.Transparency ~= 1 then
+				leaf.sourceDecalTransparency[descendant] = descendant.Transparency
+				setSourceDescendantHidden(leaf, descendant, true)
+				queueSourceRefresh(leaf)
+			end
+		end)
+	elseif descendant:IsA("JointInstance") or descendant:IsA("WeldConstraint") then
+		watch("Part0", function() queueSourceRefresh(leaf) end)
+		watch("Part1", function() queueSourceRefresh(leaf) end)
+		if descendant:IsA("JointInstance") then
+			watch("C0", function() queueSourceRefresh(leaf) end)
+			watch("C1", function() queueSourceRefresh(leaf) end)
+		end
+	elseif descendant:IsA("Constraint") then
+		watch("Attachment0", function() queueSourceRefresh(leaf) end)
+		watch("Attachment1", function() queueSourceRefresh(leaf) end)
+	elseif descendant:IsA("ObjectValue") then
+		watch("Value", function() queueSourceRefresh(leaf) end)
+	end
+	leaf.sourceConnections[descendant] = connections
+	if leaf.sourceHidden then setSourceDescendantHidden(leaf, descendant, true) end
+end
+
+local function disconnectSourceTracking(leaf: ClientLeaf)
+	for _, connections in leaf.sourceConnections do
+		for _, connection in connections do connection:Disconnect() end
+	end
+	for _, connection in leaf.sourceHierarchyConnections do connection:Disconnect() end
+	table.clear(leaf.sourceConnections)
+	table.clear(leaf.sourceHierarchyConnections)
+end
+
+local function bindSourceTracking(leaf: ClientLeaf)
+	table.insert(leaf.sourceHierarchyConnections, leaf.leafModel.DescendantAdded:Connect(function(descendant)
+		bindSourceDescendant(leaf, descendant)
+		queueSourceRefresh(leaf)
+	end))
+	table.insert(leaf.sourceHierarchyConnections, leaf.leafModel.DescendantRemoving:Connect(function(descendant)
+		local connections = leaf.sourceConnections[descendant]
+		if connections then for _, connection in connections do connection:Disconnect() end end
+		leaf.sourceConnections[descendant] = nil
+		setSourceDescendantHidden(leaf, descendant, false)
+		if descendant:IsA("BasePart") then
+			leaf.sourceLocalTransparency[descendant] = nil
+			leaf.sourceCanQuery[descendant] = nil
+		elseif descendant:IsA("Decal") then leaf.sourceDecalTransparency[descendant] = nil end
+		queueSourceRefresh(leaf)
+	end))
+	for _, descendant in leaf.leafModel:GetDescendants() do bindSourceDescendant(leaf, descendant) end
+end
+
 local function ensureLocalCollisionMirror(leaf: ClientLeaf): BasePart?
 	if Config.LocalCollisionMirror ~= true or leaf.broken then
 		return nil
@@ -426,7 +624,17 @@ local function ensureLocalCollisionMirror(leaf: ClientLeaf): BasePart?
 		return nil
 	end
 
-	local proxy = Instance.new("Part")
+	local proxy: BasePart? = nil
+	while #localCollisionPool > 0 do
+		local candidate = table.remove(localCollisionPool)
+		if candidate and candidate.Parent == renderFolder then
+			proxy = candidate
+			break
+		end
+	end
+	if not proxy then
+		proxy = Instance.new("Part")
+	end
 	proxy.Name = "_DoorSystemLocalCollision_" .. leaf.rig.Name
 	proxy.Size = source.Size
 	proxy.CFrame = leaf.hinge.CFrame * CFrame.Angles(0, leaf.visualAngle, 0) * leaf.hingeToCollision
@@ -439,17 +647,22 @@ local function ensureLocalCollisionMirror(leaf: ClientLeaf): BasePart?
 	-- queries as well as character collision. Hidden helpers stay unqueryable.
 	proxy:SetAttribute("DoorProjectileSurface", true)
 	-- Combat reports must identify the replicated slab, not this private mirror.
-	local hitPart = Instance.new("ObjectValue")
-	hitPart.Name = "DoorHitPart"
+	local hitPart = proxy:FindFirstChild("DoorHitPart")
+	if not hitPart or not hitPart:IsA("ObjectValue") then
+		hitPart = Instance.new("ObjectValue")
+		hitPart.Name = "DoorHitPart"
+		hitPart.Parent = proxy
+	end
 	hitPart.Value = source
-	hitPart.Parent = proxy
 	proxy.Material = source.Material
 	proxy.Color = source.Color
 	proxy.CastShadow = false
 	proxy.Massless = true
 	proxy.CollisionGroup = source.CollisionGroup
 	proxy.Archivable = false
-	proxy.Parent = renderFolder
+	if proxy.Parent ~= renderFolder then
+		proxy.Parent = renderFolder
+	end
 
 	leaf.sourceCollisionCanCollide = source.CanCollide
 	-- The authoritative slab remains solid on the server. Locally we disable only
@@ -487,7 +700,11 @@ local function ensureLeaf(rig: Model): ClientLeaf?
 		leafModel = leafModel,
 		renderModel = nil,
 		sourceLocalTransparency = {},
+		sourceDecalTransparency = {},
 		sourceCanQuery = {},
+		sourceConnections = {},
+		sourceHierarchyConnections = {},
+		sourceRefreshPending = false,
 		sourceHidden = false,
 		collision = collision,
 		localCollision = nil,
@@ -526,6 +743,7 @@ local function ensureLeaf(rig: Model): ClientLeaf?
 		activeMotionSound = nil,
 	}
 	leaves[rig] = state
+	bindSourceTracking(state)
 	-- Keep the visual clone authoritative for fidelity at distance, but defer the
 	-- heavier local collision/prompt proxies until the local player is relevant.
 	ensureRenderModel(state)
@@ -625,21 +843,37 @@ local function ensureLocalPromptProxy(leaf: ClientLeaf)
 
 	disableServerPromptsLocally(leaf.rig)
 
-	local anchor = Instance.new("Part")
-	anchor.Name = "_DoorSystemLocalPromptAnchor"
-	anchor.Size = Vector3.new(0.12, 0.12, 0.12)
-	anchor.Transparency = 1
-	anchor.Anchored = true
-	anchor.CanCollide = false
-	anchor.CanTouch = false
-	anchor.CanQuery = false
-	anchor.CastShadow = false
-	anchor.Archivable = false
+	local anchor: BasePart? = nil
+	while #promptAnchorPool > 0 do
+		local candidate = table.remove(promptAnchorPool)
+		if candidate and candidate.Parent == renderFolder then
+			anchor = candidate
+			break
+		end
+	end
+	if not anchor then
+		anchor = Instance.new("Part")
+		anchor.Name = "_DoorSystemLocalPromptAnchor"
+		anchor.Size = Vector3.new(0.12, 0.12, 0.12)
+		anchor.Transparency = 1
+		anchor.Anchored = true
+		anchor.CanCollide = false
+		anchor.CanTouch = false
+		anchor.CanQuery = false
+		anchor.CastShadow = false
+		anchor.Archivable = false
+	end
 	anchor.Parent = leaf.rig
 
-	local attachment = Instance.new("Attachment")
-	attachment.Name = "_DoorSystemLocalPromptAttachment"
-	attachment.Parent = anchor
+	local existingAttachment = anchor:FindFirstChild("_DoorSystemLocalPromptAttachment")
+	local attachment: Attachment
+	if existingAttachment and existingAttachment:IsA("Attachment") then
+		attachment = existingAttachment
+	else
+		attachment = Instance.new("Attachment")
+		attachment.Name = "_DoorSystemLocalPromptAttachment"
+		attachment.Parent = anchor
+	end
 
 	local authored = leaf.collision:FindFirstChild("PromptAttachment")
 	if authored and authored:IsA("Attachment") then
@@ -741,9 +975,23 @@ local function updateLocalPromptState(leaf: ClientLeaf)
 	end
 
 	disableServerPromptsLocally(leaf.rig)
+	-- Local prompt anchors are separate from the visible slab. Native prompt LOS
+	-- would hit that slab, so exclude only this door and its private presentation.
+	local character = player.Character
+	local head = character and (character:FindFirstChild("Head") or character:FindFirstChild("HumanoidRootPart"))
+	local visible = false
+	if head and head:IsA("BasePart") and leaf.promptAnchor then
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		local ignored: {Instance} = {character :: Model, leaf.rig}
+		if leaf.localCollision then table.insert(ignored, leaf.localCollision) end
+		if leaf.renderModel then table.insert(ignored, leaf.renderModel) end
+		params.FilterDescendantsInstances = ignored
+		visible = workspace:Raycast(head.Position, leaf.promptAnchor.Position - head.Position, params) == nil
+	end
 
 	if leaf.doorPrompt then
-		if leaf.broken then
+		if leaf.broken or not visible then
 			leaf.doorPrompt.Enabled = false
 		else
 			local locked = assembly:GetAttribute("Locked") == true
@@ -767,8 +1015,8 @@ local function updateLocalPromptState(leaf: ClientLeaf)
 
 	if leaf.lockPrompt then
 		local action = if assembly:GetAttribute("Locked") == true then "Unlock" else "Lock"
-		leaf.lockPrompt.Enabled = not leaf.broken
-			and assembly:GetAttribute("Breached") ~= true
+		leaf.lockPrompt.Enabled = visible and not leaf.broken
+			and (assembly:GetAttribute("Breached") ~= true or assembly:GetAttribute("RelockAfterBreach") ~= false)
 			and setting(leaf.rig, assembly, "LockPromptEnabled", false) == true
 			and setting(leaf.rig, assembly, "AllowPlayerLocking", false) == true
 			and canPlayerAccess(leaf, assembly, action)
@@ -778,7 +1026,7 @@ local function updateLocalPromptState(leaf: ClientLeaf)
 	if leaf.kickPrompt then
 		local locked = assembly:GetAttribute("Locked") == true
 		local onlyLocked = setting(leaf.rig, assembly, "KickOnlyWhenLocked", false) == true
-		leaf.kickPrompt.Enabled = not leaf.broken
+		leaf.kickPrompt.Enabled = visible and not leaf.broken
 			and setting(leaf.rig, assembly, "KickPromptEnabled", false) == true
 			and (locked or not onlyLocked)
 		leaf.kickPrompt.ActionText = if locked
@@ -1183,7 +1431,7 @@ end
 
 local function destroyLocalInteractionProxies(leaf: ClientLeaf)
 	if leaf.promptAnchor then
-		leaf.promptAnchor:Destroy()
+		releasePromptAnchor(leaf.promptAnchor)
 		leaf.promptAnchor = nil
 		leaf.promptOffset = nil
 		leaf.doorPrompt = nil
@@ -1191,7 +1439,7 @@ local function destroyLocalInteractionProxies(leaf: ClientLeaf)
 		leaf.kickPrompt = nil
 	end
 	if leaf.localCollision then
-		leaf.localCollision:Destroy()
+		releaseLocalCollision(leaf.localCollision)
 		leaf.localCollision = nil
 	end
 	if leaf.collision and leaf.collision.Parent and not leaf.broken and leaf.sourceCollisionCanCollide ~= nil then
@@ -1216,11 +1464,17 @@ local function refreshRenderLeaves()
 	local pushSq = pushDistance * pushDistance
 	local interactionDistance = Config.ClientInteractionProxyDistance or 48
 	local interactionSq = interactionDistance * interactionDistance
+	local retireDistance = interactionDistance + 12
+	local retireSq = retireDistance * retireDistance
 	local rootPosition = localRoot and localRoot.Position or nil
 	for rig, leaf in leaves do
-		if not rig.Parent then
-			if leaf.renderModel then leaf.renderModel:Destroy() end
+		-- A streamed-out assembly still owns its nested Leaves/rig hierarchy.
+		-- Checking only rig.Parent retained that whole hierarchy and its listeners.
+		if not rig:IsDescendantOf(workspace) or not findAssembly(rig) or not leaf.leafModel:IsDescendantOf(rig) then
+			disconnectSourceTracking(leaf)
+			destroyRenderModel(leaf, true)
 			destroyLocalInteractionProxies(leaf)
+			pushSentAt[rig] = nil
 			leaves[rig] = nil
 		else
 			if not leaf.collision or not leaf.collision.Parent then
@@ -1244,7 +1498,7 @@ local function refreshRenderLeaves()
 				ensureLocalCollisionMirror(leaf)
 				ensureLocalPromptProxy(leaf)
 				updateLocalPromptState(leaf)
-			elseif leaf.localCollision or leaf.promptAnchor then
+			elseif (leaf.localCollision or leaf.promptAnchor) and (leaf.broken or rootDistanceSq > retireSq) then
 				destroyLocalInteractionProxies(leaf)
 			end
 
@@ -1474,17 +1728,18 @@ local function renderLeaf(leaf: ClientLeaf, dt: number, serverNow: number, camer
 	local assembly = findAssembly(leaf.rig)
 	refreshLockIndicator(leaf, assembly)
 	local pendingPush = localPushStates[leaf.rig]
-	local lockedForPush = assembly and assembly:GetAttribute("Locked") == true
-	local yieldMinimumSpeed = tonumber(setting(leaf.rig, assembly, "LocalPushYieldMinNormalSpeed", Config.LocalPushYieldMinNormalSpeed)) or Config.LocalPushYieldMinNormalSpeed
-	if localRoot and DoorAccess and DoorAccess.GetPushContactPart and DoorAccess.GetPushContactPart(localRoot) ~= localRoot then
-		-- Holding slows walking below the ordinary speed-6 yield threshold.
-		yieldMinimumSpeed = math.min(yieldMinimumSpeed, Config.PushMinimumSpeed or 0.75)
+	-- The lock/yield-speed lookups only matter while a local push is pending; this runs
+	-- for every nearby door each frame, so resolve them lazily.
+	local localContactYield = false
+	if Config.LocalPushCollisionYield == true and pendingPush ~= nil and serverNow <= pendingPush.expiresAt then
+		local lockedForPush = assembly and assembly:GetAttribute("Locked") == true
+		local yieldMinimumSpeed = tonumber(setting(leaf.rig, assembly, "LocalPushYieldMinNormalSpeed", Config.LocalPushYieldMinNormalSpeed)) or Config.LocalPushYieldMinNormalSpeed
+		if localRoot and DoorAccess and DoorAccess.GetPushContactPart and DoorAccess.GetPushContactPart(localRoot) ~= localRoot then
+			-- Holding slows walking below the ordinary speed-6 yield threshold.
+			yieldMinimumSpeed = math.min(yieldMinimumSpeed, Config.PushMinimumSpeed or 0.75)
+		end
+		localContactYield = not lockedForPush and pendingPush.normalSpeed >= yieldMinimumSpeed
 	end
-	local localContactYield = Config.LocalPushCollisionYield == true
-		and not lockedForPush
-		and pendingPush ~= nil
-		and serverNow <= pendingPush.expiresAt
-		and pendingPush.normalSpeed >= yieldMinimumSpeed
 	-- A LocalPushState exists only after the short swept-volume, movement-direction,
 	-- side, height, and lock checks pass. Honor it immediately instead of waiting for
 	-- the root to enter the body-contact gap, when Roblox may already have killed the
@@ -1501,8 +1756,14 @@ local function renderLeaf(leaf: ClientLeaf, dt: number, serverNow: number, camer
 		leaf.collisionEnabled = true
 		local closedMirror = leaf.localCollision
 		if closedMirror and closedMirror.Parent and leaf.hingeToCollision then
-			closedMirror.CFrame = leaf.hinge.CFrame * CFrame.Angles(0, leaf.snapshotAngle, 0) * leaf.hingeToCollision
-			closedMirror.CanCollide = true
+			-- Every frame for every closed door: only write when the pose actually changed.
+			local closedCFrame = leaf.hinge.CFrame * CFrame.Angles(0, leaf.snapshotAngle, 0) * leaf.hingeToCollision
+			if closedMirror.CFrame ~= closedCFrame then
+				closedMirror.CFrame = closedCFrame
+			end
+			if not closedMirror.CanCollide then
+				closedMirror.CanCollide = true
+			end
 		end
 	end
 	if leaf.initialized
@@ -1651,10 +1912,12 @@ local function renderLeaf(leaf: ClientLeaf, dt: number, serverNow: number, camer
 	-- the cosmetic kick shake, so interaction UI never jitters during impacts.
 	-- eliminating the stair-step/jitter of a prompt attached to the replicated
 	-- server collision proxy.
-	if leaf.promptAnchor and leaf.hingeToCollision and leaf.promptOffset then
-		leaf.promptAnchor.CFrame = baseHingeRotation * leaf.hingeToCollision * leaf.promptOffset
+	if leaf.promptAnchor then
+		if leaf.hingeToCollision and leaf.promptOffset then
+			leaf.promptAnchor.CFrame = baseHingeRotation * leaf.hingeToCollision * leaf.promptOffset
+		end
+		updateLocalPromptState(leaf)
 	end
-	updateLocalPromptState(leaf)
 
 	-- Local collision mirror: the local player collides with a private slab that is
 	-- driven from the exact same render-frame hinge angle as the visible clone. The
@@ -1668,14 +1931,14 @@ local function renderLeaf(leaf: ClientLeaf, dt: number, serverNow: number, camer
 			leaf.sourceCollisionCanCollide = nil
 		end
 	end
-	local localCollision = ensureLocalCollisionMirror(leaf)
-	if localCollision and leaf.hingeToCollision then
-		-- While the replicated slab is non-collidable locally, keep its query pose on
-		-- the exact authoritative visual angle so client-side bullets cannot hit a stale
-		-- invisible closed-door position.
-		if leaf.collision and leaf.collision.Parent then
-			leaf.collision.CFrame = baseHingeRotation * leaf.hingeToCollision
-		end
+	if leaf.collision and leaf.collision.Parent and leaf.hingeToCollision then
+		-- Keep the replicated slab query pose aligned with the authoritative visual
+		-- angle (both near and 48-300 studs away) so client-side bullets cannot hit
+		-- a stale closed-door position.
+		leaf.collision.CFrame = baseHingeRotation * leaf.hingeToCollision
+	end
+	local localCollision = leaf.localCollision
+	if localCollision and localCollision.Parent and leaf.hingeToCollision then
 		localCollision.CFrame = baseHingeRotation * leaf.hingeToCollision
 
 		-- Per-player hybrid collision: only THIS client can yield its private proxy while
