@@ -143,6 +143,7 @@ export type ClientLeaf = {
 	hinge: BasePart,
 	leafModel: Model,
 	renderModel: Model?,
+	renderSourcePrimary: BasePart?,
 	sourceLocalTransparency: {[BasePart]: number},
 	sourceDecalTransparency: {[Decal]: number},
 	sourceCanQuery: {[BasePart]: boolean},
@@ -389,6 +390,7 @@ local function destroyRenderModel(leaf: ClientLeaf, showSource: boolean, keepCol
 		end
 		leaf.renderModel:Destroy()
 		leaf.renderModel = nil
+		leaf.renderSourcePrimary = nil
 	end
 
 	if not keepCollision and leaf.localCollision then
@@ -498,6 +500,7 @@ local function ensureRenderModel(leaf: ClientLeaf): Model?
 	clone:PivotTo(hingeRotation * leaf.hingeToLeaf)
 
 	leaf.renderModel = clone
+	leaf.renderSourcePrimary = source.PrimaryPart
 	leaf.frontMotor = findHandleMotor(clone, "HandleFrontMotor")
 	leaf.backMotor = findHandleMotor(clone, "HandleBackMotor")
 	leaf.lockFrontMotor = findHandleMotor(clone, "LockFrontMotor")
@@ -539,7 +542,16 @@ local function bindSourceDescendant(leaf: ClientLeaf, descendant: Instance)
 		table.insert(connections, descendant:GetPropertyChangedSignal(property):Connect(callback))
 	end
 	if descendant:IsA("BasePart") then
-		watch("Transparency", function() if leaf.sourceHidden then queueSourceRefresh(leaf) end end)
+		watch("Transparency", function()
+			if not leaf.sourceHidden then return end
+			local visual = leaf.renderModel
+			local primary = visual and visual.PrimaryPart
+			if descendant == leaf.renderSourcePrimary and descendant == leaf.leafModel.PrimaryPart and primary then
+				primary.Transparency = descendant.Transparency
+			else
+				queueSourceRefresh(leaf)
+			end
+		end)
 		watch("LocalTransparencyModifier", function()
 			if leaf.sourceHidden and descendant.LocalTransparencyModifier ~= 1 then
 				leaf.sourceLocalTransparency[descendant] = descendant.LocalTransparencyModifier
@@ -699,6 +711,7 @@ local function ensureLeaf(rig: Model): ClientLeaf?
 		hinge = hinge,
 		leafModel = leafModel,
 		renderModel = nil,
+		renderSourcePrimary = nil,
 		sourceLocalTransparency = {},
 		sourceDecalTransparency = {},
 		sourceCanQuery = {},
