@@ -96,6 +96,11 @@ end
 
 local function valueMatches(instance: Instance, itemName: string?, category: string?, keyId: string?): boolean
 	local instanceCategory = nonEmptyString(instance:GetAttribute("Category"))
+	-- Ordinary geometry cannot satisfy a required category. Door keys still
+	-- reach the master-key override even when another category was requested.
+	if category and instanceCategory ~= category and instanceCategory ~= "DoorKey" then
+		return false
+	end
 	local instanceKeyId = nonEmptyString(instance:GetAttribute("DoorKeyId"))
 		or nonEmptyString(instance:GetAttribute("KeyId"))
 	local displayName = nonEmptyString(instance:GetAttribute("DisplayName"))
@@ -137,7 +142,8 @@ local function playerHasItem(player: Player, itemName: string?, category: string
 			if itemMatches(root, itemName, category, keyId) then
 				return true
 			end
-			for _, descendant in root:GetDescendants() do
+			local candidates = if category then root:QueryDescendants("[$Category], ObjectValue") else root:GetDescendants()
+			for _, descendant in candidates do
 				if itemMatches(descendant, itemName, category, keyId) then
 					return true
 				end
@@ -147,7 +153,8 @@ local function playerHasItem(player: Player, itemName: string?, category: string
 
 	local character = player.Character
 	if character then
-		for _, descendant in character:GetDescendants() do
+		local candidates = if category then character:QueryDescendants("[$Category], ObjectValue") else character:GetDescendants()
+		for _, descendant in candidates do
 			if itemMatches(descendant, itemName, category, keyId) then
 				return true
 			end
@@ -222,6 +229,9 @@ function DoorAccess.Check(
 ): (boolean, string?)
 	if not player or not player.Parent or not assembly or not assembly.Parent then
 		return false, "PlayerUnavailable"
+	end
+	if player.Character and player.Character:GetAttribute("CombatCuffId") ~= nil then
+		return false, "Cuffed"
 	end
 
 	local gui=player:FindFirstChildOfClass("PlayerGui")
