@@ -1604,7 +1604,8 @@ local function scanLocalPushIntent(now: number)
 	end
 
 	local pushRoot = if DoorAccess and DoorAccess.GetPushContactPart then DoorAccess.GetPushContactPart(localRoot) else localRoot
-	if localRoot.Parent and localRoot.Parent:GetAttribute("CombatGrabRole") == "Victim" then
+	if localRoot.Parent and (localRoot.Parent:GetAttribute("CombatGrabRole") == "Victim"
+		or localRoot.Parent:GetAttribute("CombatCuffId") ~= nil) then
 		return
 	end
 	local pushPosition = pushRoot.Position

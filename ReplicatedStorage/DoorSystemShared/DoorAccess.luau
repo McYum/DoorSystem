@@ -230,6 +230,9 @@ function DoorAccess.Check(
 	if not player or not player.Parent or not assembly or not assembly.Parent then
 		return false, "PlayerUnavailable"
 	end
+	if player.Character and player.Character:GetAttribute("CombatCuffId") ~= nil then
+		return false, "Cuffed"
+	end
 
 	local gui=player:FindFirstChildOfClass("PlayerGui")
 	if player:GetAttribute("LockpickInteracting")==true or gui and gui:GetAttribute("LockpickUIOpen")==true then return false,"Lockpicking" end

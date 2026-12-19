@@ -819,6 +819,11 @@ local function leafLooksOpen(leaf: LeafState): boolean
 	-- The prompt represents the action that makes sense NOW, not merely the current
 	-- angle. If a half-open door is actively closing, show Open so the prompt can
 	-- decisively reverse it. Likewise an explicit open target counts as open intent.
+	if leaf.mode == "HandleEngaged" then
+		return true
+	elseif leaf.mode == "HandleEngagedClose" then
+		return false
+	end
 	if leaf.targetAngle ~= nil then
 		return math.abs(leaf.targetAngle) >= threshold
 	end
@@ -1163,6 +1168,7 @@ end
 
 local function promptSetAssembly(state: AssemblyState, sourceLeaf: LeafState, player: Player, shouldClose: boolean)
 	local mode = tostring(attr(state.model, "PromptOpenMode", "Single"))
+	local paired = #state.leaves == 2 and leafLooksOpen(state.leaves[1]) == leafLooksOpen(state.leaves[2])
 	if mode == "All" then
 		for _, leaf in state.leaves do
 			if shouldClose then
@@ -1176,6 +1182,19 @@ local function promptSetAssembly(state: AssemblyState, sourceLeaf: LeafState, pl
 			requestPromptClose(sourceLeaf, player, true)
 		else
 			requestPromptOpen(sourceLeaf, player, true)
+		end
+		-- Matching double-door leaves operate together; mixed leaves stay independent.
+		-- Open the operated leaf first so its lock access cannot be bypassed via a sibling.
+		if paired and (shouldClose or not state.locked) then
+			for _, leaf in state.leaves do
+				if leaf ~= sourceLeaf then
+					if shouldClose then
+						requestPromptClose(leaf, player, false)
+					else
+						requestPromptOpen(leaf, player, false)
+					end
+				end
+			end
 		end
 	end
 	updatePromptText(state)
@@ -1196,26 +1215,6 @@ local function promptToggleAssembly(state: AssemblyState, sourceLeaf: LeafState,
 	promptSetAssembly(state, sourceLeaf, player, shouldClose)
 end
 
-local function connectLeafPrompts(state: AssemblyState, leaf: LeafState)
-	if leaf.prompt then
-		leaf.prompt.Triggered:Connect(function(player)
-			promptToggleAssembly(state, leaf, player)
-		end)
-	end
-	if leaf.lockPrompt then
-		leaf.lockPrompt.Triggered:Connect(function(player)
-			if setting(leaf.rig, state.model, "AllowPlayerLocking", Config.AllowPlayerLocking) then
-				DoorService.ToggleLock(state.model, player, leaf.rig)
-			end
-		end)
-	end
-	if leaf.kickPrompt then
-		leaf.kickPrompt.Triggered:Connect(function(player)
-			DoorService.Kick(state.model, player, leaf.rig)
-		end)
-	end
-end
-
 local function playerWithinInteractionRange(player: Player, leaf: LeafState, baseDistance: number): boolean
 	local root = select(1, rootCharacter(player))
 	if not root then
@@ -1230,15 +1229,29 @@ local function playerWithinInteractionRange(player: Player, leaf: LeafState, bas
 
 	-- Validate against the actual current leaf rather than only the hinge. This
 	-- remains correct when the door is already open and the handle/free edge has moved.
-	return math.abs(p.X) <= half.X + reach
-		and math.abs(p.Y) <= half.Y + math.min(reach, 3.0)
-		and math.abs(p.Z) <= half.Z + reach
+	if math.abs(p.X) > half.X + reach
+		or math.abs(p.Y) > half.Y + math.min(reach, 3.0)
+		or math.abs(p.Z) > half.Z + reach then
+		return false
+	end
+
+	local head = root.Parent:FindFirstChild("Head")
+	local origin = if head and head:IsA("BasePart") then head.Position else root.Position
+	local attachment = leaf.collision:FindFirstChild("PromptAttachment")
+	local target = if attachment and attachment:IsA("Attachment")
+		then (cf * attachment.CFrame).Position else cf.Position
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	-- The operated slab must not block its own handle from either side.
+	params.FilterDescendantsInstances = {root.Parent, leaf.rig}
+	return workspace:Raycast(origin, target - origin, params) == nil
 end
 
 local clientInteractRate: {[Player]: number} = {}
 
 local function handleClientInteraction(player: Player, rig: Instance, action: any)
 	if player:GetAttribute("LockpickInteracting")==true then return end
+	if player.Character and player.Character:GetAttribute("CombatCuffId") ~= nil then return end
 	if not rig:IsA("Model") then
 		return
 	end
@@ -1301,6 +1314,24 @@ local function handleClientInteraction(player: Player, rig: Instance, action: an
 			return
 		end
 		DoorService.Kick(state.model, player, leaf.rig)
+	end
+end
+
+local function connectLeafPrompts(_state: AssemblyState, leaf: LeafState)
+	if leaf.prompt then
+		leaf.prompt.Triggered:Connect(function(player)
+			handleClientInteraction(player, leaf.rig, "Toggle")
+		end)
+	end
+	if leaf.lockPrompt then
+		leaf.lockPrompt.Triggered:Connect(function(player)
+			handleClientInteraction(player, leaf.rig, "Lock")
+		end)
+	end
+	if leaf.kickPrompt then
+		leaf.kickPrompt.Triggered:Connect(function(player)
+			handleClientInteraction(player, leaf.rig, "Kick")
+		end)
 	end
 end
 
@@ -1964,7 +1995,8 @@ local function computePushContact(
 end
 
 local function applyPlayerPush(leaf: LeafState, sample: PlayerSample, dt: number, clientAssisted: boolean?): boolean
-	if sample.root.Parent and sample.root.Parent:GetAttribute("CombatGrabRole") == "Victim" then
+	if sample.root.Parent and (sample.root.Parent:GetAttribute("CombatGrabRole") == "Victim"
+		or sample.root.Parent:GetAttribute("CombatCuffId") ~= nil) then
 		return false
 	end
 	local state = assemblies[leaf.assembly]
@@ -2139,7 +2171,8 @@ local function applyActivePushDrivers(leaf: LeafState, dt: number, now: number):
 			leaf.drivers[player] = nil
 			continue
 		end
-		if root.Parent and root.Parent:GetAttribute("CombatGrabRole") == "Victim" then
+		if root.Parent and (root.Parent:GetAttribute("CombatGrabRole") == "Victim"
+			or root.Parent:GetAttribute("CombatCuffId") ~= nil) then
 			leaf.drivers[player] = nil
 			continue
 		end
@@ -2259,7 +2292,8 @@ local clientPushRate: {[Player]: {[Model]: number}} = {}
 
 local function handleClientPush(player: Player, rig: Instance, clientIntent: any)
 	if player:GetAttribute("LockpickInteracting")==true then return end
-	if player.Character and player.Character:GetAttribute("CombatGrabRole") == "Victim" then
+	if player.Character and (player.Character:GetAttribute("CombatGrabRole") == "Victim"
+		or player.Character:GetAttribute("CombatCuffId") ~= nil) then
 		return
 	end
 	if not rig:IsA("Model") then
@@ -2946,7 +2980,14 @@ function DoorService.SetLocked(assembly: Model, locked: boolean, player: Player?
 	end
 
 	if locked and (assembly:GetAttribute("Breached") == true or assembly:GetAttribute("LockBroken") == true) then
-		if external and attr(assembly, "ExternalLockRepairsBrokenLock", Config.ExternalLockRepairsBrokenLock) == true then
+		local repairLock = if external
+			then attr(assembly, "ExternalLockRepairsBrokenLock", Config.ExternalLockRepairsBrokenLock)
+			else attr(assembly, "RelockAfterBreach", Config.RelockAfterBreach)
+		if repairLock == true then
+			-- A breached latch is reusable; a detached/broken leaf still needs Reset.
+			for _, leaf in state.leaves do
+				if leaf.broken then return end
+			end
 			assembly:SetAttribute("Breached", false)
 			assembly:SetAttribute("LockBroken", false)
 			for _, leaf in state.leaves do
@@ -2954,6 +2995,7 @@ function DoorService.SetLocked(assembly: Model, locked: boolean, player: Player?
 				local maxHealth = tonumber(setting(leaf.rig, assembly, "MaxHealth", Config.MaxHealth)) or Config.MaxHealth
 				leaf.health = maxHealth
 				leaf.rig:SetAttribute("Health", maxHealth)
+				leaf.rig:SetAttribute("HealthPercent", if maxHealth > 0 then 1 else 0)
 				leaf.rig:SetAttribute("Breached", false)
 				leaf.rig:SetAttribute("LockBroken", false)
 			end
@@ -3127,7 +3169,7 @@ local function launchClosedAssemblyCompanions(state: AssemblyState, struckLeaf: 
 	end
 end
 
-function DoorService.Kick(assembly: Model, player: Player?, leafRig: Model?)
+function DoorService.Kick(assembly: Model, player: Player?, leafRig: Model?, damageMultiplier: number?)
 	local state = assemblies[assembly]
 	if not state then
 		return
@@ -3162,7 +3204,7 @@ function DoorService.Kick(assembly: Model, player: Player?, leafRig: Model?)
 	if not leaf.breached and breakable then
 		local minDamage = tonumber(setting(leaf.rig, leaf.assembly, "KickDamageMin", Config.KickDamageMin)) or Config.KickDamageMin
 		local maxDamage = tonumber(setting(leaf.rig, leaf.assembly, "KickDamageMax", Config.KickDamageMax)) or Config.KickDamageMax
-		leaf.health -= math.random(math.floor(minDamage), math.floor(maxDamage))
+		leaf.health -= math.random(math.floor(minDamage), math.floor(maxDamage)) * math.clamp(tonumber(damageMultiplier) or 1, 0, 4)
 		leaf.rig:SetAttribute("Health", math.max(0, leaf.health))
 		local kickMaxHealth = math.max(0, tonumber(setting(leaf.rig, leaf.assembly, "MaxHealth", Config.MaxHealth)) or Config.MaxHealth)
 		leaf.rig:SetAttribute("HealthPercent", if kickMaxHealth > 0 then math.clamp(leaf.health / kickMaxHealth, 0, 1) else 0)
